@@ -1487,6 +1487,34 @@ func TestHandler_NsTestUnresolvable(t *testing.T) {
 	}
 }
 
+func TestHandler_Handle_NXNAME_FORMERR(t *testing.T) {
+	h := testHandler("example.com")
+	req := new(dns.Msg)
+	req.SetQuestion("myip.example.com.", 128)
+	req.SetEdns0(4096, true)
+	addr, _ := net.ResolveUDPAddr("udp", "127.0.0.1:0")
+	msg := h.Handle(req, addr, "")
+	if msg.Rcode != dns.RcodeFormatError {
+		t.Fatalf("rcode=%d want FORMERR", msg.Rcode)
+	}
+	w := &captureWriter{transport: "UDP"}
+	h.ServeDNS(w, req)
+	if w.msg == nil || w.msg.Rcode != dns.RcodeFormatError {
+		t.Fatalf("ServeDNS rcode=%v want FORMERR", w.msg)
+	}
+	found := false
+	if opt := w.msg.IsEdns0(); opt != nil {
+		for _, o := range opt.Option {
+			if ede, ok := o.(*dns.EDNS0_EDE); ok && ede.InfoCode == dns.ExtendedErrorCodeInvalidQueryType {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected EDE 30 Invalid Query Type on NXNAME query")
+	}
+}
+
 func TestFirstLabelUnderZone(t *testing.T) {
 	tests := []struct {
 		qname, domain, want string
