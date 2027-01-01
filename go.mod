@@ -7,10 +7,10 @@ toolchain go1.27.5
 require (
 	github.com/cloudflare/circl v1.6.5
 	github.com/gorilla/websocket v1.5.3
-	github.com/miekg/dns v1.1.59
+	github.com/miekg/dns v1.1.75
 	github.com/prometheus/client_golang v1.23.2
 	github.com/quic-go/quic-go v0.40.1
-	golang.org/x/crypto v0.54.0
+	golang.org/x/crypto v0.59.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
@@ -29,10 +29,10 @@ require (
 	go.uber.org/mock v0.3.0 // indirect
 	go.yaml.in/yaml/v2 v2.4.2 // indirect
 	golang.org/x/exp v0.0.0-20221205204356-47842c84f3db // indirect
-	golang.org/x/mod v0.17.0 // indirect
-	golang.org/x/net v0.56.0 // indirect
-	golang.org/x/sync v0.13.0 // indirect
-	golang.org/x/sys v0.47.0 // indirect
-	golang.org/x/tools v0.21.0 // indirect
+	golang.org/x/mod v0.38.0 // indirect
+	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/sync v0.23.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/tools v0.48.0 // indirect
 	google.golang.org/protobuf v1.36.8 // indirect
 )
