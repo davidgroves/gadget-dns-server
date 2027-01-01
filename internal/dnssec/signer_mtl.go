@@ -38,40 +38,24 @@ func (s *Signer) signResponseMTL(msg *dns.Msg, req *dns.Msg, qnameFQDN string, q
 	jobs = append(jobs, s.collectMTLJobs(&msg.Answer, inception, expiration, expiredInception, expiredExpiration, futureInception, futureExpiration)...)
 	jobs = append(jobs, s.collectMTLJobs(&msg.Ns, inception, expiration, expiredInception, expiredExpiration, futureInception, futureExpiration)...)
 
-	isNoData := msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0 && len(msg.Ns) > 0 && msg.Ns[0].Header().Rrtype == dns.TypeSOA
-	nsecMissingFQDN := s.dnssecFailedFQDN("nsec-missing")
-	nsec3InsteadFQDN := s.dnssecFailedFQDN("nsec3-instead")
-	if msg.Rcode == dns.RcodeNameError || isNoData {
-		if qnameFQDN == nsecMissingFQDN {
-			// Skip NSEC entirely so validators see denial without NSEC
-		} else if qnameFQDN == nsec3InsteadFQDN {
-			nsec3 := s.nsec3ForName(qnameFQDN, qtype, isNoData)
-			msg.Ns = append(msg.Ns, nsec3...)
-		} else {
-			nsecs := s.nsecForName(qnameFQDN, qtype, isNoData)
-			msg.Ns = append(msg.Ns, nsecs...)
-			if msg.Rcode == dns.RcodeNameError {
-				if wc := s.nsecForWildcard(); wc != nil {
-					msg.Ns = append(msg.Ns, wc)
-				}
-			}
-			var nsecRRs []dns.RR
-			for _, rr := range msg.Ns {
-				if rr.Header().Rrtype == dns.TypeNSEC {
-					nsecRRs = append(nsecRRs, rr)
-				}
-			}
-			for _, rrset := range groupRRSet(nsecRRs) {
-				if len(rrset) == 0 {
-					continue
-				}
-				job, err := s.newMTLJob(&msg.Ns, rrset, s.zsk, inception, expiration)
-				if err != nil {
-					return err
-				}
-				jobs = append(jobs, job)
-			}
+	if err := s.appendDenialRecords(msg, qnameFQDN, qtype); err != nil {
+		return err
+	}
+	var nsecRRs []dns.RR
+	for _, rr := range msg.Ns {
+		if rr.Header().Rrtype == dns.TypeNSEC {
+			nsecRRs = append(nsecRRs, rr)
 		}
+	}
+	for _, rrset := range groupRRSet(nsecRRs) {
+		if len(rrset) == 0 {
+			continue
+		}
+		job, err := s.newMTLJob(&msg.Ns, rrset, s.zsk, inception, expiration)
+		if err != nil {
+			return err
+		}
+		jobs = append(jobs, job)
 	}
 
 	if err := s.finishMTLJobs(jobs, SigTagFromRequest(req)); err != nil {

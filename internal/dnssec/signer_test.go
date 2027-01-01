@@ -64,23 +64,9 @@ func TestSigner_SignResponse_NXDOMAIN_NSEC(t *testing.T) {
 	req.SetEdns0(4096, true) // DO bit so signer adds NSEC/RRSIG
 	addr, _ := net.ResolveUDPAddr("udp", "127.0.0.1:0")
 	msg := h.Handle(req, addr, "")
-	if msg.Rcode != dns.RcodeNameError {
-		t.Fatalf("rcode=%d want NXDOMAIN", msg.Rcode)
-	}
-	var hasNSEC, hasRRSIG bool
-	for _, rr := range msg.Ns {
-		switch rr.Header().Rrtype {
-		case dns.TypeNSEC:
-			hasNSEC = true
-		case dns.TypeRRSIG:
-			hasRRSIG = true
-		}
-	}
-	if !hasNSEC {
-		t.Error("missing NSEC for NXDOMAIN")
-	}
-	if !hasRRSIG {
-		t.Error("missing RRSIG for NSEC")
+	assertCompactMissingName(t, msg, "nonexistent.example.com.")
+	if !nsecCoveredByRRSIG(msg) {
+		t.Error("missing RRSIG for compact NSEC")
 	}
 }
 
@@ -100,26 +86,17 @@ func TestSigner_SignResponse_NXDOMAIN_Direct(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var hasNSEC, hasRRSIG bool
-	for _, rr := range msg.Ns {
-		switch rr.Header().Rrtype {
-		case dns.TypeNSEC:
-			hasNSEC = true
-		case dns.TypeRRSIG:
-			hasRRSIG = true
-		}
+	if msg.Rcode != dns.RcodeSuccess {
+		t.Fatalf("rcode=%d want NOERROR", msg.Rcode)
 	}
-	if !hasNSEC {
-		t.Error("missing NSEC")
-	}
-	if !hasRRSIG {
+	assertCompactNSEC(t, msg, "nonexistent.example.com.", true)
+	if !nsecCoveredByRRSIG(msg) {
 		t.Errorf("missing RRSIG; msg.Ns has %d RRs", len(msg.Ns))
 	}
 }
 
-// TestSigner_SignResponse_NXDOMAIN_WildcardCover verifies RFC 4035 §3.1.3.2: NXDOMAIN response
-// includes an NSEC that covers the wildcard (*.<zone>) so validators can prove no wildcard match.
-func TestSigner_SignResponse_NXDOMAIN_WildcardCover(t *testing.T) {
+// Compact denial claims the QNAME exists, so a missing name does not need a separate wildcard NSEC.
+func TestSigner_SignResponse_CompactDenial_NoWildcardNSEC(t *testing.T) {
 	ksk, _ := GenerateKeyPair("example.com.", dns.ECDSAP256SHA256, true)
 	zsk, _ := GenerateKeyPair("example.com.", dns.ECDSAP256SHA256, false)
 	signer := NewSigner("example.com", ksk, zsk)
@@ -135,27 +112,10 @@ func TestSigner_SignResponse_NXDOMAIN_WildcardCover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wildcardFQDN := "*.example.com."
-	var foundWildcardNSEC bool
-	for _, rr := range msg.Ns {
-		nsec, ok := rr.(*dns.NSEC)
-		if !ok {
-			continue
-		}
-		// RFC 4035 §3.1.3.2: need an NSEC where owner < *.zone < next
-		if nsec.Hdr.Name < wildcardFQDN && wildcardFQDN < nsec.NextDomain {
-			foundWildcardNSEC = true
-			break
-		}
-	}
-	if !foundWildcardNSEC {
-		t.Error("NXDOMAIN response must include an NSEC that covers the wildcard (*.example.com.); see RFC 4035 §3.1.3.2")
-	}
+	assertCompactNSEC(t, msg, "tp49w.nkmra.example.com.", true)
 }
 
-// TestSigner_SignResponse_NXDOMAIN_SnameCover verifies RFC 4035 §3.1.3.2: NXDOMAIN response
-// includes an NSEC that covers the SNAME (qname) in canonical order so validators accept the proof.
-func TestSigner_SignResponse_NXDOMAIN_SnameCover(t *testing.T) {
+func TestSigner_SignResponse_CompactDenial_SnameOwner(t *testing.T) {
 	ksk, _ := GenerateKeyPair("dnssrc.fibrecat.org.", dns.ECDSAP256SHA256, true)
 	zsk, _ := GenerateKeyPair("dnssrc.fibrecat.org.", dns.ECDSAP256SHA256, false)
 	signer := NewSigner("dnssrc.fibrecat.org", ksk, zsk)
@@ -172,42 +132,23 @@ func TestSigner_SignResponse_NXDOMAIN_SnameCover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Validator checks: some NSEC (owner, next) must satisfy owner < qname < next in canonical order.
-	var foundCover bool
-	for _, rr := range msg.Ns {
-		nsec, ok := rr.(*dns.NSEC)
-		if !ok {
-			continue
-		}
-		if dnsCanonicalLess(nsec.Hdr.Name, qname) && dnsCanonicalLess(qname, nsec.NextDomain) {
-			foundCover = true
-			break
-		}
-	}
-	if !foundCover {
-		t.Error("NXDOMAIN response must include an NSEC that covers the SNAME (ixcuh.pq2ws.dnssrc.fibrecat.org.) in canonical order; see RFC 4035 §3.1.3.2")
-	}
+	assertCompactNSEC(t, msg, qname, true)
 }
 
-// TestSigner_SignResponse_NXDOMAIN_zzzzz exercises the path where qname sorts after the last
-// name in the zone (single NSEC(last, apex)); also packs the message to catch any wire-format panic.
-func TestSigner_SignResponse_NXDOMAIN_zzzzz(t *testing.T) {
+func TestSigner_SignResponse_CompactDenial_zzzzz(t *testing.T) {
 	ksk, _ := GenerateKeyPair("dnssrc.fibrecat.org.", dns.ECDSAP256SHA256, true)
 	zsk, _ := GenerateKeyPair("dnssrc.fibrecat.org.", dns.ECDSAP256SHA256, false)
 	signer := NewSigner("dnssrc.fibrecat.org", ksk, zsk)
 	h := handler.New(handler.Config{Domain: "dnssrc.fibrecat.org", Signer: signer})
 	req := new(dns.Msg)
 	req.SetQuestion("zzzzz.dnssrc.fibrecat.org.", dns.TypeTXT)
-	req.SetEdns0(4096, true) // DO bit so signer adds NSEC/RRSIG
+	req.SetEdns0(4096, true)
 	addr, _ := net.ResolveUDPAddr("udp", "127.0.0.1:0")
 	msg := h.Handle(req, addr, "")
 	if msg == nil {
 		t.Fatal("Handle returned nil")
 	}
-	if msg.Rcode != dns.RcodeNameError {
-		t.Fatalf("rcode=%d want NXDOMAIN", msg.Rcode)
-	}
-	// Pack to wire format (can panic if any RR is invalid)
+	assertCompactMissingName(t, msg, "zzzzz.dnssrc.fibrecat.org.")
 	_, err := msg.Pack()
 	if err != nil {
 		t.Fatalf("Pack: %v", err)
@@ -239,30 +180,21 @@ func TestSigner_SignResponse_delay10_A_NODATA(t *testing.T) {
 	if len(msg.Answer) != 0 {
 		t.Fatalf("delay-10 A: NODATA should have no Answer, got %d", len(msg.Answer))
 	}
-	var nsecOwner string
-	for _, rr := range msg.Ns {
-		if nsec, ok := rr.(*dns.NSEC); ok {
-			nsecOwner = nsec.Hdr.Name
-			// NODATA NSEC must be for the qname (name exists), not a gap
-			if nsec.Hdr.Name != "delay-10.example.com." {
-				t.Errorf("NODATA NSEC owner=%q want delay-10.example.com. (name-exists NSEC)", nsec.Hdr.Name)
-			}
-			// TypeBitMap for delay-* is TXT only; qtype A excluded so bitmap should contain TXT
-			hasTXT := false
-			for _, t := range nsec.TypeBitMap {
-				if t == dns.TypeTXT {
-					hasTXT = true
-					break
-				}
-			}
-			if !hasTXT {
-				t.Errorf("NODATA NSEC TypeBitMap should include TXT for delay-10, got %v", nsec.TypeBitMap)
-			}
-			break
-		}
+	nsec := firstNSEC(msg)
+	if nsec == nil {
+		t.Fatal("missing NSEC in NODATA response")
 	}
-	if nsecOwner == "" {
-		t.Error("missing NSEC in NODATA response")
+	if nsec.Hdr.Name != "delay-10.example.com." {
+		t.Errorf("NODATA NSEC owner=%q want delay-10.example.com. (name-exists NSEC)", nsec.Hdr.Name)
+	}
+	if nsec.NextDomain != "\\000.delay-10.example.com." {
+		t.Errorf("NODATA NSEC next=%q want \\000.delay-10.example.com.", nsec.NextDomain)
+	}
+	if !bitmapHas(nsec.TypeBitMap, dns.TypeTXT) {
+		t.Errorf("NODATA NSEC TypeBitMap should include TXT for delay-10, got %v", nsec.TypeBitMap)
+	}
+	if bitmapHas(nsec.TypeBitMap, 128) {
+		t.Errorf("existing name delay-10 must not carry NXNAME, got %v", nsec.TypeBitMap)
 	}
 }
 
@@ -506,11 +438,11 @@ func TestSigner_SignResponse_nsec_wrong_next(t *testing.T) {
 	if msg.Rcode != dns.RcodeSuccess {
 		t.Fatalf("rcode=%d", msg.Rcode)
 	}
-	zoneApex := "example.com."
+	wantNext := "\\000.nsec-wrong-next.dnssec-failed.example.com."
 	for _, rr := range msg.Ns {
 		if nsec, ok := rr.(*dns.NSEC); ok && nsec.Hdr.Name == "nsec-wrong-next.dnssec-failed.example.com." {
-			if nsec.NextDomain == zoneApex {
-				t.Errorf("nsec-wrong-next: NSEC NextDomain should not be zone apex %q", zoneApex)
+			if nsec.NextDomain == wantNext {
+				t.Errorf("nsec-wrong-next: NSEC NextDomain should not be the compact successor %q", wantNext)
 			}
 			return
 		}
@@ -843,4 +775,267 @@ func TestSigner_ExistingNames_ContainsKnownLabels(t *testing.T) {
 			t.Errorf("ExistingNames missing %q (add to signer list when adding handler host/gadget)", w)
 		}
 	}
+}
+
+func TestSigner_CompactDenial_DoesNotCoverDynamicName(t *testing.T) {
+	ksk, _ := GenerateKeyPair("example.com.", dns.ECDSAP256SHA256, true)
+	zsk, _ := GenerateKeyPair("example.com.", dns.ECDSAP256SHA256, false)
+	signer := NewSigner("example.com", ksk, zsk)
+	h := handler.New(handler.Config{Domain: "example.com", Signer: signer})
+	req := new(dns.Msg)
+	req.SetQuestion("nonexistent.example.com.", dns.TypeA)
+	req.SetEdns0(4096, true)
+	addr, _ := net.ResolveUDPAddr("udp", "127.0.0.1:0")
+	msg := h.Handle(req, addr, "")
+	assertCompactMissingName(t, msg, "nonexistent.example.com.")
+	nsec := firstNSEC(msg)
+	if nsec == nil {
+		t.Fatal("missing NSEC")
+	}
+	if nsecCovers(nsec, "delay-10.example.com.") {
+		t.Fatalf("compact NSEC %s %s covers delay-10.example.com.", nsec.Hdr.Name, nsec.NextDomain)
+	}
+}
+
+func TestSigner_SignResponse_NODATA_FixedName(t *testing.T) {
+	ksk, _ := GenerateKeyPair("example.com.", dns.ECDSAP256SHA256, true)
+	zsk, _ := GenerateKeyPair("example.com.", dns.ECDSAP256SHA256, false)
+	signer := NewSigner("example.com", ksk, zsk)
+	h := handler.New(handler.Config{Domain: "example.com", Signer: signer})
+	addr, _ := net.ResolveUDPAddr("udp", "127.0.0.1:0")
+	for _, tc := range []struct {
+		qname string
+		qtype uint16
+		next  string
+	}{
+		{"myip.example.com.", dns.TypeMX, "\\000.myip.example.com."},
+		{"counter.example.com.", dns.TypeMX, "\\000.counter.example.com."},
+	} {
+		req := new(dns.Msg)
+		req.SetQuestion(tc.qname, tc.qtype)
+		req.SetEdns0(4096, true)
+		msg := h.Handle(req, addr, "")
+		if msg.Rcode != dns.RcodeSuccess {
+			t.Fatalf("%s: rcode=%d want NOERROR", tc.qname, msg.Rcode)
+		}
+		if len(msg.Answer) != 0 {
+			t.Fatalf("%s: NODATA should have empty answer", tc.qname)
+		}
+		nsec := firstNSEC(msg)
+		if nsec == nil {
+			t.Fatalf("%s: missing NSEC", tc.qname)
+		}
+		if nsec.Hdr.Name != tc.qname {
+			t.Errorf("%s: NSEC owner=%q", tc.qname, nsec.Hdr.Name)
+		}
+		if nsec.NextDomain != tc.next {
+			t.Errorf("%s: NSEC next=%q want %q", tc.qname, nsec.NextDomain, tc.next)
+		}
+		if bitmapHas(nsec.TypeBitMap, 128) {
+			t.Errorf("%s: existing name must not carry NXNAME, bitmap=%v", tc.qname, nsec.TypeBitMap)
+		}
+		if !bitmapHas(nsec.TypeBitMap, dns.TypeRRSIG) || !bitmapHas(nsec.TypeBitMap, dns.TypeNSEC) {
+			t.Errorf("%s: NODATA bitmap should include RRSIG and NSEC, got %v", tc.qname, nsec.TypeBitMap)
+		}
+	}
+}
+
+func TestSigner_SignResponse_noDO_MissingName_NXDOMAIN(t *testing.T) {
+	ksk, _ := GenerateKeyPair("example.com.", dns.ECDSAP256SHA256, true)
+	zsk, _ := GenerateKeyPair("example.com.", dns.ECDSAP256SHA256, false)
+	signer := NewSigner("example.com", ksk, zsk)
+	h := handler.New(handler.Config{Domain: "example.com", Signer: signer})
+	req := new(dns.Msg)
+	req.SetQuestion("nonexistent.example.com.", dns.TypeA)
+	addr, _ := net.ResolveUDPAddr("udp", "127.0.0.1:0")
+	msg := h.Handle(req, addr, "")
+	if msg.Rcode != dns.RcodeNameError {
+		t.Fatalf("rcode=%d want NXDOMAIN without DO", msg.Rcode)
+	}
+	for _, rr := range msg.Ns {
+		if rr.Header().Rrtype == dns.TypeNSEC {
+			t.Fatal("unsigned missing-name response must not include NSEC")
+		}
+	}
+}
+
+func TestCompactSuccessor_PrependAndFallback(t *testing.T) {
+	got := compactSuccessor("a.example.com.", "example.com.")
+	if got != "\\000.a.example.com." {
+		t.Fatalf("successor=%q want \\000.a.example.com.", got)
+	}
+	long := longInZoneName(t, "example.com.", 254)
+	if dnsNameWireLen(long) != 254 {
+		t.Fatalf("constructed name wire len=%d want 254", dnsNameWireLen(long))
+	}
+	next := compactSuccessor(long, "example.com.")
+	if next == "\\000."+long {
+		t.Fatal("prepend successor should be illegal at 254 octets")
+	}
+	if dnsNameWireLen(next) > 255 {
+		t.Fatalf("fallback successor wire len=%d", dnsNameWireLen(next))
+	}
+	if !nameInZone(next, "example.com.") {
+		t.Fatalf("fallback successor %q left the zone", next)
+	}
+	if !dnsCanonicalLess(long, next) {
+		t.Fatalf("fallback successor %q is not after %q", next, long)
+	}
+	nsec := &dns.NSEC{
+		Hdr:        dns.RR_Header{Name: long, Rrtype: dns.TypeNSEC, Class: dns.ClassINET, Ttl: 300},
+		NextDomain: next,
+		TypeBitMap: []uint16{dns.TypeRRSIG, dns.TypeNSEC, 128},
+	}
+	msg := new(dns.Msg)
+	msg.Ns = []dns.RR{nsec}
+	if _, err := msg.Pack(); err != nil {
+		t.Fatalf("Pack fallback NSEC: %v", err)
+	}
+}
+
+func TestSigner_Alg19_CompactDenial_PackVerify(t *testing.T) {
+	ksk, err := GenerateKeyPair("alg19.example.com.", ALG_MTLMLDSA44, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zsk, err := GenerateKeyPair("alg19.example.com.", ALG_MTLMLDSA44, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := NewSigner("alg19.example.com", ksk, zsk)
+	h := handler.New(handler.Config{Domain: "alg19.example.com", Signer: signer})
+	req := new(dns.Msg)
+	req.SetQuestion("nonexistent.alg19.example.com.", dns.TypeA)
+	req.SetEdns0(4096, true)
+	addr, _ := net.ResolveUDPAddr("udp", "127.0.0.1:0")
+	msg := h.Handle(req, addr, "")
+	assertCompactMissingName(t, msg, "nonexistent.alg19.example.com.")
+	if _, err := msg.Pack(); err != nil {
+		t.Fatalf("Pack: %v", err)
+	}
+	nsec := firstNSEC(msg)
+	var sig *dns.RRSIG
+	for _, rr := range msg.Ns {
+		if s, ok := rr.(*dns.RRSIG); ok && s.TypeCovered == dns.TypeNSEC {
+			sig = s
+			break
+		}
+	}
+	if nsec == nil || sig == nil {
+		t.Fatal("missing NSEC or RRSIG")
+	}
+	if err := VerifyRRset(sig, []dns.RR{nsec}, zsk.DNSKEY); err != nil {
+		t.Fatalf("NSEC verify: %v", err)
+	}
+}
+
+func assertCompactMissingName(t *testing.T, msg *dns.Msg, qname string) {
+	t.Helper()
+	if msg.Rcode != dns.RcodeSuccess {
+		t.Fatalf("rcode=%d want NOERROR", msg.Rcode)
+	}
+	if len(msg.Answer) != 0 {
+		t.Fatalf("answer=%d want empty", len(msg.Answer))
+	}
+	hasSOA := false
+	for _, rr := range msg.Ns {
+		if rr.Header().Rrtype == dns.TypeSOA {
+			hasSOA = true
+			break
+		}
+	}
+	if !hasSOA {
+		t.Fatal("missing SOA in authority")
+	}
+	assertCompactNSEC(t, msg, qname, true)
+}
+
+func assertCompactNSEC(t *testing.T, msg *dns.Msg, qname string, wantNXNAME bool) {
+	t.Helper()
+	var nsecs []*dns.NSEC
+	for _, rr := range msg.Ns {
+		if nsec, ok := rr.(*dns.NSEC); ok {
+			nsecs = append(nsecs, nsec)
+		}
+	}
+	if len(nsecs) != 1 {
+		t.Fatalf("NSEC count=%d want 1", len(nsecs))
+	}
+	nsec := nsecs[0]
+	if fqdnForCompare(nsec.Hdr.Name) != fqdnForCompare(qname) {
+		t.Errorf("NSEC owner=%q want %q", nsec.Hdr.Name, qname)
+	}
+	wantNext := "\\000." + dns.Fqdn(strings.ToLower(qname))
+	if nsec.NextDomain != wantNext {
+		t.Errorf("NSEC next=%q want %q", nsec.NextDomain, wantNext)
+	}
+	if !bitmapHas(nsec.TypeBitMap, dns.TypeRRSIG) || !bitmapHas(nsec.TypeBitMap, dns.TypeNSEC) {
+		t.Errorf("bitmap=%v missing RRSIG or NSEC", nsec.TypeBitMap)
+	}
+	if wantNXNAME && !bitmapHas(nsec.TypeBitMap, 128) {
+		t.Errorf("bitmap=%v missing type 128 NXNAME", nsec.TypeBitMap)
+	}
+}
+
+func firstNSEC(msg *dns.Msg) *dns.NSEC {
+	for _, rr := range msg.Ns {
+		if nsec, ok := rr.(*dns.NSEC); ok {
+			return nsec
+		}
+	}
+	return nil
+}
+
+func nsecCoveredByRRSIG(msg *dns.Msg) bool {
+	for _, rr := range msg.Ns {
+		if sig, ok := rr.(*dns.RRSIG); ok && sig.TypeCovered == dns.TypeNSEC {
+			return true
+		}
+	}
+	return false
+}
+
+func bitmapHas(bitmap []uint16, rrtype uint16) bool {
+	for _, t := range bitmap {
+		if t == rrtype {
+			return true
+		}
+	}
+	return false
+}
+
+func nsecCovers(nsec *dns.NSEC, name string) bool {
+	if nsec == nil {
+		return false
+	}
+	owner := fqdnForCompare(nsec.Hdr.Name)
+	next := fqdnForCompare(nsec.NextDomain)
+	name = fqdnForCompare(name)
+	if dnsCanonicalLess(next, owner) || next == owner {
+		return dnsCanonicalLess(owner, name) || dnsCanonicalLess(name, next)
+	}
+	return dnsCanonicalLess(owner, name) && dnsCanonicalLess(name, next)
+}
+
+func longInZoneName(t *testing.T, zone string, wireLen int) string {
+	t.Helper()
+	zone = dns.Fqdn(zone)
+	remain := wireLen - dnsNameWireLen(zone)
+	if remain <= 0 {
+		t.Fatalf("zone %s already uses %d octets", zone, dnsNameWireLen(zone))
+	}
+	var labels []string
+	for remain > 0 {
+		// Each extra label costs 1 length octet plus payload; leave room for the zone.
+		payload := remain - 1
+		if payload > 63 {
+			payload = 63
+		}
+		if payload < 1 {
+			t.Fatalf("cannot fill remaining %d octets", remain)
+		}
+		labels = append(labels, strings.Repeat("a", payload))
+		remain -= 1 + payload
+	}
+	return labelsToName(labels) + zone
 }

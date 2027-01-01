@@ -13,7 +13,7 @@ Some testing features inspired by [whoami.akamai.net](https://whoami.akamai.net)
 - **ACME**: Obtain Let's Encrypt certificates (HTTP-01) and optional background renewal
 - **Single HTTP server** for ACME challenge, `/healthcheck`, `/metrics` (Prometheus), `/feed` (query/response stream)
 - **Config**: CLI flags, environment variables (`GADGET_*`), or YAML file. Canonical deployment: delegate the zone to this server (NS at apex), serve apex and `www.<zone>` A/AAAA — see [examples/config.yaml](examples/config.yaml).
-- **DNSSEC**: Optional on-the-fly signing with KSK/ZSK; supports algorithms 8, 10, 13, 14, 15, 16, 18, and 19; NSEC for denial; CDS for parent. Optional child zones `algN.<domain>` force one algorithm, and algorithm 19 returns condensed MTL signatures when the client sends a matching SigTag
+- **DNSSEC**: Optional on-the-fly signing with KSK/ZSK; supports algorithms 8, 10, 13, 14, 15, 16, 18, and 19; compact denial of existence (RFC 9824) for DNSSEC queries, so a signed missing name returns NOERROR with one NSEC carrying NXNAME; queries without the DO bit still return NXDOMAIN. CDS for parent. Optional child zones `algN.<domain>` force one algorithm, and algorithm 19 returns condensed MTL signatures when the client sends a matching SigTag
 
 ## Build
 

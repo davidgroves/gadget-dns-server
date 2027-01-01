@@ -1,6 +1,7 @@
 package dnssec
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -138,7 +139,7 @@ func isDNSSECRequestType(qtype uint16) bool {
 	}
 }
 
-// SignResponse signs the message: adds RRSIGs to Answer and Ns, adds NSEC for NXDOMAIN/no-data.
+// SignResponse signs the message: adds RRSIGs to Answer and Ns, and compact NSEC denial (RFC 9824).
 // DNSSEC data (RRSIG, NSEC, DNSKEY in Ns) is only included when:
 // 1) the requested qtype is a DNSSEC type (RRSIG, NSEC, NSEC3, DNSKEY, DS), or
 // 2) the request has EDNS with the DO (DNSSEC OK) bit set (e.g. dig +dnssec).
@@ -199,46 +200,61 @@ func (s *Signer) SignResponse(msg *dns.Msg, req *dns.Msg) error {
 	// Sign Ns section (use KSK for DNSKEY RRset, ZSK for others)
 	msg.Ns = s.signSection(msg.Ns, inception, expiration, expiredInception, expiredExpiration, futureInception, futureExpiration, true)
 
-	// For NXDOMAIN or no-data (SOA in Ns), add NSEC (or NSEC3 / skip) covering the gap
-	isNoData := msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0 && len(msg.Ns) > 0 && msg.Ns[0].Header().Rrtype == dns.TypeSOA
-	nsecMissingFQDN := s.dnssecFailedFQDN("nsec-missing")
-	nsec3InsteadFQDN := s.dnssecFailedFQDN("nsec3-instead")
-	if msg.Rcode == dns.RcodeNameError || isNoData {
-		if qnameFQDN == nsecMissingFQDN {
-			// Skip NSEC entirely so validators see denial without NSEC
-		} else if qnameFQDN == nsec3InsteadFQDN {
-			// Emit NSEC3 instead of NSEC (zone is NSEC-only; validators expect NSEC)
-			nsec3 := s.nsec3ForName(qnameFQDN, qtype, isNoData)
-			msg.Ns = append(msg.Ns, nsec3...)
-		} else {
-			nsecs := s.nsecForName(qnameFQDN, qtype, isNoData)
-			msg.Ns = append(msg.Ns, nsecs...)
-			// RFC 4035 §3.1.3.2: for NXDOMAIN also include an NSEC that covers the wildcard (*.<zone>)
-			if msg.Rcode == dns.RcodeNameError {
-				if wc := s.nsecForWildcard(); wc != nil {
-					msg.Ns = append(msg.Ns, wc)
-				}
-			}
-			// Sign each NSEC RRset separately (RFC 4035: RRset = same owner + type)
-			var nsecRRs []dns.RR
-			for _, rr := range msg.Ns {
-				if rr.Header().Rrtype == dns.TypeNSEC {
-					nsecRRs = append(nsecRRs, rr)
-				}
-			}
-			for _, rrset := range groupRRSet(nsecRRs) {
-				if len(rrset) == 0 {
-					continue
-				}
-				sigs, err := s.signRRSetWithKey(rrset, s.zsk, inception, expiration)
-				if err != nil {
-					return err
-				}
-				msg.Ns = append(msg.Ns, sigs...)
-			}
-		}
+	if err := s.appendDenialRecords(msg, qnameFQDN, qtype); err != nil {
+		return err
+	}
+	if err := s.signDenialNSECs(msg, inception, expiration); err != nil {
+		return err
 	}
 
+	return nil
+}
+
+// appendDenialRecords applies RFC 9824 compact denial for DNSSEC responses.
+// Nonexistent names become NOERROR/NODATA with one NSEC at QNAME carrying NXNAME.
+// NODATA responses keep NOERROR and get a compact NSEC listing the types at QNAME.
+func (s *Signer) appendDenialRecords(msg *dns.Msg, qnameFQDN string, qtype uint16) error {
+	isNoData := msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0 && len(msg.Ns) > 0 && msg.Ns[0].Header().Rrtype == dns.TypeSOA
+	nameError := msg.Rcode == dns.RcodeNameError
+	if !nameError && !isNoData {
+		return nil
+	}
+	if nameError {
+		// RFC 9824 §3.1: signed nonexistent names are NODATA, not NXDOMAIN.
+		msg.Rcode = dns.RcodeSuccess
+	}
+	nsecMissingFQDN := s.dnssecFailedFQDN("nsec-missing")
+	nsec3InsteadFQDN := s.dnssecFailedFQDN("nsec3-instead")
+	if qnameFQDN == nsecMissingFQDN {
+		// Skip NSEC entirely so validators see denial without NSEC
+		return nil
+	}
+	if qnameFQDN == nsec3InsteadFQDN {
+		// Emit NSEC3 instead of NSEC (zone is NSEC-only; validators expect NSEC)
+		msg.Ns = append(msg.Ns, s.nsec3ForName(qnameFQDN, qtype, isNoData)...)
+		return nil
+	}
+	msg.Ns = append(msg.Ns, s.nsecForName(qnameFQDN, qtype, nameError)...)
+	return nil
+}
+
+func (s *Signer) signDenialNSECs(msg *dns.Msg, inception, expiration int64) error {
+	var nsecRRs []dns.RR
+	for _, rr := range msg.Ns {
+		if rr.Header().Rrtype == dns.TypeNSEC {
+			nsecRRs = append(nsecRRs, rr)
+		}
+	}
+	for _, rrset := range groupRRSet(nsecRRs) {
+		if len(rrset) == 0 {
+			continue
+		}
+		sigs, err := s.signRRSetWithKey(rrset, s.zsk, inception, expiration)
+		if err != nil {
+			return err
+		}
+		msg.Ns = append(msg.Ns, sigs...)
+	}
 	return nil
 }
 
@@ -324,7 +340,7 @@ func (s *Signer) signRRSetWithKey(rrset []dns.RR, kp *KeyPair, inception, expira
 		return nil, err
 	}
 	// sig-fail.dnssec-failed.<zone>: deliberately invalid RRSIG for the gadget RRset (A/TXT) so validators get SERVFAIL.
-	// Do not corrupt RRSIGs for NSEC at sig-fail (used in NXDOMAIN when qname sorts after sig-fail), or Pack() fails.
+	// Do not corrupt RRSIGs for NSEC at sig-fail, or Pack() fails.
 	sigFailFQDN := s.dnssecFailedFQDN("sig-fail")
 	if fqdnForCompare(h.Name) == sigFailFQDN && h.Rrtype != dns.TypeNSEC {
 		// Corrupt the signature so validation fails.
@@ -365,110 +381,51 @@ func groupRRSet(rrs []dns.RR) [][]dns.RR {
 	return groups
 }
 
-func (s *Signer) nsecForName(name string, qtype uint16, isNoData bool) []dns.RR {
+// nsecForName returns one compact NSEC (RFC 9824) owned by the query name.
+// nonexistent selects the NXNAME bitmap used for names the handler reported as missing.
+func (s *Signer) nsecForName(name string, qtype uint16, nonexistent bool) []dns.RR {
 	name = dns.Fqdn(strings.ToLower(name))
-	prev, next := s.prevNext(name)
-	// Name exists: NODATA needs NSEC(owner=name, NextDomain=next, TypeBitMap=types at name \ {qtype}).
-	// For NODATA we must use this path even when name is not in existingNames (e.g. delay-10, ttl-N, size-N).
-	if prev == "" && next == "" || isNoData {
-		var nextName string
-		if prev == "" && next == "" {
-			nextName = s.nextForExistingName(name)
-		} else {
-			nextName = s.nextNameInZoneAfter(name)
-		}
-		// nsec-wrong-next.dnssec-failed.<zone>: last name in zone must have NextDomain = apex; we set wrong value so validators get bogus.
-		nsecWrongNextFQDN := s.dnssecFailedFQDN("nsec-wrong-next")
-		if name == nsecWrongNextFQDN && nextName == s.zoneFQDN {
-			for _, n := range s.existingNames {
-				if n != s.zoneFQDN {
-					nextName = n
-					break
-				}
-			}
-		}
-		if nextName == "" {
-			return nil
-		}
-		types := s.typesAtName(name)
-		bitmap := make([]uint16, 0, len(types))
-		for _, t := range types {
-			if t != qtype {
-				bitmap = append(bitmap, t)
-			}
-		}
-		if len(bitmap) == 0 {
-			return nil
-		}
-		sort.Slice(bitmap, func(i, j int) bool { return bitmap[i] < bitmap[j] })
-		nsec := &dns.NSEC{
-			Hdr:        dns.RR_Header{Name: name, Rrtype: dns.TypeNSEC, Class: dns.ClassINET, Ttl: 300},
-			NextDomain: nextName,
-			TypeBitMap: bitmap,
-		}
-		return []dns.RR{nsec}
+	nextName := compactSuccessor(name, s.zoneFQDN)
+	// nsec-wrong-next.dnssec-failed.<zone>: emit a next name that is not the compact successor.
+	if name == s.dnssecFailedFQDN("nsec-wrong-next") {
+		nextName = s.zoneFQDN
 	}
-	// NXDOMAIN: qname sorts before first existing name. RFC 4034 §4.1.1: the last NSEC in the zone
-	// must have NextDomain = zone apex. existingNames is in canonical order so [0]=apex, [len-1]=last.
-	if prev == "" {
-		if len(s.existingNames) == 0 {
-			return nil
-		}
-		last := s.existingNames[len(s.existingNames)-1]
-		firstAfterApex := s.zoneFQDN
-		if len(s.existingNames) > 1 {
-			firstAfterApex = s.existingNames[1]
-		}
-		typesLast := s.typesAtName(last)
-		sort.Slice(typesLast, func(i, j int) bool { return typesLast[i] < typesLast[j] })
-		typesApex := s.typesAtName(s.zoneFQDN)
-		return []dns.RR{
-			&dns.NSEC{
-				Hdr:        dns.RR_Header{Name: last, Rrtype: dns.TypeNSEC, Class: dns.ClassINET, Ttl: 300},
-				NextDomain: s.zoneFQDN,
-				TypeBitMap: typesLast,
-			},
-			&dns.NSEC{
-				Hdr:        dns.RR_Header{Name: s.zoneFQDN, Rrtype: dns.TypeNSEC, Class: dns.ClassINET, Ttl: 300},
-				NextDomain: firstAfterApex,
-				TypeBitMap: typesApex,
-			},
-		}
-	}
-	typesPrev := s.typesAtName(prev)
-	sort.Slice(typesPrev, func(i, j int) bool { return typesPrev[i] < typesPrev[j] })
-	nsec := &dns.NSEC{
-		Hdr:        dns.RR_Header{Name: prev, Rrtype: dns.TypeNSEC, Class: dns.ClassINET, Ttl: 300},
-		NextDomain: next,
-		TypeBitMap: typesPrev,
-	}
-	return []dns.RR{nsec}
-}
-
-// nsecForWildcard returns an NSEC RR that covers the wildcard (*.<zone>) for NXDOMAIN proof of non-existence.
-// RFC 4035 §3.1.3.2: the name server MUST include an NSEC RR proving that no RRsets match via wildcard expansion.
-// Uses a synthetic owner "!.<zone>" (sorts before "*.<zone>") and next = first existing name >= wildcard.
-func (s *Signer) nsecForWildcard() dns.RR {
-	wildcardFQDN := dns.Fqdn("*." + s.zone)
-	if len(s.existingNames) == 0 {
+	if nextName == "" {
 		return nil
 	}
-	i := s.canonicalSearch(wildcardFQDN)
-	var nextName string
-	if i < len(s.existingNames) {
-		nextName = s.existingNames[i]
+	var bitmap []uint16
+	if nonexistent {
+		bitmap = []uint16{dns.TypeRRSIG, dns.TypeNSEC, dns.TypeNXNAME}
 	} else {
-		nextName = s.existingNames[0]
+		bitmap = nodataBitmap(s.typesAtName(name), qtype)
 	}
-	// Synthetic owner that sorts before *.zone (e.g. "!.example.com."; '!' < '*')
-	ownerFQDN := dns.Fqdn("!." + s.zone)
-	bitmap := []uint16{dns.TypeNSEC, dns.TypeRRSIG}
-	sort.Slice(bitmap, func(a, b int) bool { return bitmap[a] < bitmap[b] })
-	return &dns.NSEC{
-		Hdr:        dns.RR_Header{Name: ownerFQDN, Rrtype: dns.TypeNSEC, Class: dns.ClassINET, Ttl: 300},
+	if len(bitmap) == 0 {
+		return nil
+	}
+	return []dns.RR{&dns.NSEC{
+		Hdr:        dns.RR_Header{Name: name, Rrtype: dns.TypeNSEC, Class: dns.ClassINET, Ttl: 300},
 		NextDomain: nextName,
 		TypeBitMap: bitmap,
+	}}
+}
+
+// nodataBitmap lists types present at an existing name, including RRSIG and NSEC on signed responses.
+func nodataBitmap(types []uint16, qtype uint16) []uint16 {
+	seen := make(map[uint16]struct{}, len(types)+2)
+	for _, t := range types {
+		seen[t] = struct{}{}
 	}
+	seen[dns.TypeRRSIG] = struct{}{}
+	seen[dns.TypeNSEC] = struct{}{}
+	bitmap := make([]uint16, 0, len(seen))
+	for t := range seen {
+		if t == qtype && t != dns.TypeRRSIG && t != dns.TypeNSEC {
+			continue
+		}
+		bitmap = append(bitmap, t)
+	}
+	sort.Slice(bitmap, func(i, j int) bool { return bitmap[i] < bitmap[j] })
+	return bitmap
 }
 
 // nsec3ForName returns one or more NSEC3 RRs for the nsec3-instead fail case (zone is NSEC-only; returning NSEC3 is bogus).
@@ -487,34 +444,6 @@ func (s *Signer) nsec3ForName(name string, qtype uint16, isNoData bool) []dns.RR
 		TypeBitMap: []uint16{dns.TypeSOA},
 	}
 	return []dns.RR{nsec3}
-}
-
-// nextForExistingName returns the next name in canonical order after name (name must be in existingNames).
-func (s *Signer) nextForExistingName(name string) string {
-	i := s.canonicalSearch(name)
-	if i >= len(s.existingNames) || s.existingNames[i] != name {
-		return ""
-	}
-	nextIdx := (i + 1) % len(s.existingNames)
-	return s.existingNames[nextIdx]
-}
-
-// nextNameInZoneAfter returns the next existing name in zone (canonical) order after name (name need not be in existingNames).
-// Used for NODATA NSEC when the name is a dynamic gadget (e.g. delay-10, ttl-N) not in existingNames.
-func (s *Signer) nextNameInZoneAfter(name string) string {
-	if len(s.existingNames) == 0 {
-		return ""
-	}
-	i := s.canonicalSearch(name)
-	// existingNames[i] is the first >= name in canonical order. Skip if equal to get next after name.
-	for i < len(s.existingNames) && s.existingNames[i] == name {
-		i++
-	}
-	if i < len(s.existingNames) {
-		return s.existingNames[i]
-	}
-	// name sorts after all existing names; next is apex (wrap)
-	return s.existingNames[0]
 }
 
 // typesAtName returns the RR types served at this name (for NSEC TypeBitMap in NODATA).
@@ -555,24 +484,6 @@ func (s *Signer) typesAtName(name string) []uint16 {
 		// Other subdomains (e.g. qname-min, diag, www, ns0): allow A, AAAA, TXT
 		return []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeTXT}
 	}
-}
-
-func (s *Signer) prevNext(name string) (prev, next string) {
-	i := s.canonicalSearch(name)
-	if i < len(s.existingNames) && s.existingNames[i] == name {
-		return "", ""
-	}
-	if i == 0 {
-		prev = ""
-		next = s.existingNames[0]
-	} else if i == len(s.existingNames) {
-		prev = s.existingNames[i-1]
-		next = s.zoneFQDN
-	} else {
-		prev = s.existingNames[i-1]
-		next = s.existingNames[i]
-	}
-	return prev, next
 }
 
 // dnssecFailedFQDN returns the FQDN for a fail-type under dnssec-failed.<zone>.
@@ -619,10 +530,104 @@ func dnsCanonicalLess(a, b string) bool {
 	return false
 }
 
-// canonicalSearch returns the smallest index i such that existingNames[i] >= name in canonical order.
-// If name is greater than all, returns len(existingNames).
-func (s *Signer) canonicalSearch(name string) int {
-	return sort.Search(len(s.existingNames), func(i int) bool {
-		return !dnsCanonicalLess(s.existingNames[i], name)
-	})
+const maxDNSNameWire = 255
+
+// compactSuccessor returns the RFC 9824 immediate successor of qname: a leading
+// label of one zero octet. The result stays inside the zone. If prepending would
+// exceed the 255-octet name limit, the closest legal in-zone successor is used.
+func compactSuccessor(qname, zoneFQDN string) string {
+	qname = dns.Fqdn(strings.ToLower(qname))
+	zoneFQDN = dns.Fqdn(strings.ToLower(zoneFQDN))
+	prepended := "\\000." + qname
+	if dnsNameWireLen(prepended) <= maxDNSNameWire {
+		return prepended
+	}
+	labels := dns.SplitDomainName(qname)
+	if len(labels) == 0 {
+		return qname
+	}
+	// A name this long cannot have descendants, so extending the first label stays in-zone.
+	if len(labels[0]) < 63 {
+		extended := append([]string{}, labels...)
+		extended[0] = labels[0] + "\x00"
+		cand := labelsToName(extended)
+		if dnsNameWireLen(cand) <= maxDNSNameWire && nameInZone(cand, zoneFQDN) {
+			return cand
+		}
+	}
+	if incremented, ok := incrementFirstLabel(labels); ok {
+		cand := labelsToName(incremented)
+		if dnsNameWireLen(cand) <= maxDNSNameWire && nameInZone(cand, zoneFQDN) && dnsCanonicalLess(qname, cand) {
+			return cand
+		}
+	}
+	return qname
+}
+
+func dnsNameWireLen(name string) int {
+	labels := dns.SplitDomainName(dns.Fqdn(name))
+	n := 1
+	for _, label := range labels {
+		if len(label) > 63 {
+			return maxDNSNameWire + 1
+		}
+		n += 1 + len(label)
+	}
+	return n
+}
+
+func nameInZone(name, zoneFQDN string) bool {
+	name = dns.Fqdn(strings.ToLower(name))
+	zoneFQDN = dns.Fqdn(strings.ToLower(zoneFQDN))
+	return name == zoneFQDN || strings.HasSuffix(name, "."+zoneFQDN)
+}
+
+func incrementFirstLabel(labels []string) ([]string, bool) {
+	if len(labels) == 0 {
+		return nil, false
+	}
+	out := append([]string{}, labels...)
+	b := []byte(out[0])
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] != 0xff {
+			b[i]++
+			out[0] = string(b)
+			return out, true
+		}
+		b[i] = 0
+	}
+	if len(b) >= 63 {
+		return nil, false
+	}
+	out[0] = string(append(b, 0))
+	return out, true
+}
+
+func labelsToName(labels []string) string {
+	if len(labels) == 0 {
+		return "."
+	}
+	escaped := make([]string, len(labels))
+	for i, label := range labels {
+		escaped[i] = escapeDNSLabel(label)
+	}
+	return strings.Join(escaped, ".") + "."
+}
+
+func escapeDNSLabel(label string) string {
+	var b strings.Builder
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		if c == '.' || c == '\\' {
+			b.WriteByte('\\')
+			b.WriteByte(c)
+			continue
+		}
+		if c < 0x21 || c > 0x7e {
+			fmt.Fprintf(&b, "\\%03d", c)
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }

@@ -318,6 +318,11 @@ func (h *Handler) FinalizeResponse(r *dns.Msg, msg *dns.Msg) {
 			udpSize = 4096
 		}
 		msg.SetEdns0(udpSize, reqOpt.Do())
+		if len(r.Question) > 0 && r.Question[0].Qtype == dns.TypeNXNAME {
+			if respOpt := msg.IsEdns0(); respOpt != nil && !responseHasEDE(respOpt, dns.ExtendedErrorCodeInvalidQueryType) {
+				respOpt.Option = append(respOpt.Option, &dns.EDNS0_EDE{InfoCode: dns.ExtendedErrorCodeInvalidQueryType})
+			}
+		}
 	}
 	// set-answer-* / set-answer-txt-* (A and TXT only), then set-cookie-*, set-ede-*, etc. from parsed set-options (stacked)
 	if len(r.Question) > 0 {
@@ -393,6 +398,21 @@ func (h *Handler) Handle(r *dns.Msg, clientAddr net.Addr, transport string) *dns
 		return msg
 	}
 	q := r.Question[0]
+	// RFC 9824 §3.5: NXNAME is a Meta-TYPE and must not be queried.
+	if q.Qtype == dns.TypeNXNAME {
+		msg.Rcode = dns.RcodeFormatError
+		if opt := r.IsEdns0(); opt != nil {
+			udpSize := opt.UDPSize()
+			if udpSize == 0 {
+				udpSize = 4096
+			}
+			msg.SetEdns0(udpSize, opt.Do())
+			if respOpt := msg.IsEdns0(); respOpt != nil {
+				respOpt.Option = append(respOpt.Option, &dns.EDNS0_EDE{InfoCode: dns.ExtendedErrorCodeInvalidQueryType})
+			}
+		}
+		return msg
+	}
 	qname := strings.TrimSuffix(strings.ToLower(q.Name), ".")
 
 	// CH class: hostname.bind and version.bind (RFC 4892)
@@ -1718,6 +1738,15 @@ func requestHasNSID(opt *dns.OPT) bool {
 func responseHasNSID(opt *dns.OPT) bool {
 	for _, o := range opt.Option {
 		if _, ok := o.(*dns.EDNS0_NSID); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func responseHasEDE(opt *dns.OPT, code uint16) bool {
+	for _, o := range opt.Option {
+		if ede, ok := o.(*dns.EDNS0_EDE); ok && ede.InfoCode == code {
 			return true
 		}
 	}
