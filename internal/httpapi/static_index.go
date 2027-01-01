@@ -299,6 +299,28 @@ const indexHTML = `<!DOCTYPE html>
 	</div>
 
 	<div class="endpoint">
+		<h2>Algorithm zones</h2>
+		<p>Each child zone <code>algN.__ZONE__</code> is a full gadget zone whose DNSKEY and RRSIG records use only that DNSSEC algorithm. The parent zone keeps its own algorithm. Gadgets such as <code>myip</code>, <code>www</code>, <code>diag</code>, and <code>dnssec-failed</code> work under the child the same way they work under the parent.</p>
+		<p>This server publishes <code>alg8</code>, <code>alg10</code>, <code>alg13</code>, <code>alg14</code>, <code>alg15</code>, <code>alg16</code>, <code>alg18</code>, and <code>alg19</code>:</p>
+		<ul style="margin:0.25rem 0 0.5rem 0; padding-left:1.25rem; color:var(--text-muted);">
+			<li><code>alg8</code> — RSASHA256</li>
+			<li><code>alg10</code> — RSASHA512</li>
+			<li><code>alg13</code> — ECDSAP256SHA256</li>
+			<li><code>alg14</code> — ECDSAP384SHA384</li>
+			<li><code>alg15</code> — ED25519</li>
+			<li><code>alg16</code> — ED448</li>
+			<li><code>alg18</code> — ML-DSA-44</li>
+			<li><code>alg19</code> — MTL-ML-DSA-44</li>
+		</ul>
+		<p>The parent answers DS and NS at each child cut. Use TCP for algorithms 18 and 19, because those signatures are larger than a typical UDP response.</p>
+		<pre>dig +tcp +dnssec myip.alg18.__ZONE__ A</pre>
+		<pre>dig +tcp +dnssec alg18.__ZONE__ DS</pre>
+		<pre>dig +tcp +dnssec alg18.__ZONE__ DNSKEY</pre>
+		<p>Algorithm 19 returns a full MTL signature. EDNS option 65050 carries a SigTag of <code>SID || right</code> from that signature. A later query with the matching SigTag returns the condensed signature. A query without the option, or with a stale tag, returns the full signature again.</p>
+		<pre>dig +tcp +dnssec myip.alg19.__ZONE__ A</pre>
+	</div>
+
+	<div class="endpoint">
 		<h2>DNSSEC fail tests (dnssec-failed subdomain)</h2>
 		<p>These names deliberately break DNSSEC so you can check that your resolver validates (you should get SERVFAIL or no answer when validation is on). All fail-case names live under <code>dnssec-failed.__ZONE__</code>.</p>
 		<ul style="margin:0.25rem 0 0.5rem 0; padding-left:1.25rem; color:var(--text-muted);">
