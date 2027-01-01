@@ -69,6 +69,14 @@ type Handler struct {
 	qnameMinRecorder QnameMinRecorder
 	// Optional metrics recorder (e.g. Prometheus)
 	metricsRecorder MetricsRecorder
+	// Algorithm child zones served under this parent.
+	children []algorithmChild
+}
+
+type algorithmChild struct {
+	name    string
+	handler *Handler
+	ds      *dns.DS
 }
 
 // soaParams holds SOA fields.
@@ -130,6 +138,25 @@ type Signer interface {
 // CDSProvider can supply the zone's CDS record (for parent DS). Implemented by dnssec.Signer.
 type CDSProvider interface {
 	CDSRecord() *dns.CDS
+}
+
+// AlgorithmZone is a signed child zone such as alg18.example.com.
+type AlgorithmZone struct {
+	Name    string
+	Handler *Handler
+	DS      *dns.DS
+}
+
+// SetAlgorithmZones attaches child gadget zones. Parent answers DS and NS at each cut.
+func (h *Handler) SetAlgorithmZones(zones []AlgorithmZone) {
+	h.children = h.children[:0]
+	for _, z := range zones {
+		name := strings.TrimSuffix(strings.ToLower(z.Name), ".")
+		if name == "" || z.Handler == nil {
+			continue
+		}
+		h.children = append(h.children, algorithmChild{name: name, handler: z.Handler, ds: z.DS})
+	}
 }
 
 // New creates a new Handler.
@@ -251,16 +278,39 @@ func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		}
 	}
 	h.FinalizeResponse(r, msg)
+	// UDP answers must fit the payload size the client advertised. TC tells the client to retry over TCP.
+	if transport == "UDP" {
+		truncateToUDPSize(msg, udpPayloadLimit(r))
+	}
 	_ = w.WriteMsg(msg)
 }
 
-// FinalizeResponse applies post-Handle tweaks: EDNS OPT, default NSID (when client sent NSID), DNSKEY TC, set-noedns (omit OPT), and set-cookie/set-ede/set-nsid/set-flags/set-rcode/set-status/set-id from the first label.
+// udpPayloadLimit returns the maximum UDP response size for r.
+// No EDNS means 512 bytes. EDNS sizes below 512 are treated as 512, and sizes above 4096 are capped at 4096.
+func udpPayloadLimit(r *dns.Msg) int {
+	if r == nil {
+		return dns.MinMsgSize
+	}
+	opt := r.IsEdns0()
+	if opt == nil {
+		return dns.MinMsgSize
+	}
+	size := int(opt.UDPSize())
+	if size < dns.MinMsgSize {
+		size = dns.MinMsgSize
+	}
+	if size > 4096 {
+		size = 4096
+	}
+	return size
+}
+
+// FinalizeResponse applies post-Handle tweaks: EDNS OPT, default NSID (when client sent NSID), set-noedns (omit OPT), and set-cookie/set-ede/set-nsid/set-flags/set-rcode/set-status/set-id from the first label.
 func (h *Handler) FinalizeResponse(r *dns.Msg, msg *dns.Msg) {
 	// RFC 6891 §7: if the request had EDNS, include OPT in the response (skip for BADVERS — we already set OPT in Handle)
-	udpSize := uint16(512)
 	var reqOpt *dns.OPT
 	if reqOpt = r.IsEdns0(); reqOpt != nil && msg.Rcode != dns.RcodeBadVers {
-		udpSize = reqOpt.UDPSize()
+		udpSize := reqOpt.UDPSize()
 		if udpSize == 0 {
 			udpSize = 4096
 		}
@@ -268,14 +318,6 @@ func (h *Handler) FinalizeResponse(r *dns.Msg, msg *dns.Msg) {
 			udpSize = 4096
 		}
 		msg.SetEdns0(udpSize, reqOpt.Do())
-	}
-	// RFC 1035 §4.2: DNSKEY response often exceeds 512 bytes; set TC so client retries over TCP
-	if len(r.Question) > 0 {
-		q := r.Question[0]
-		qname := strings.TrimSuffix(strings.ToLower(q.Name), ".")
-		if qname == h.domain && q.Qtype == dns.TypeDNSKEY && udpSize <= 512 {
-			msg.Truncated = true
-		}
 	}
 	// set-answer-* / set-answer-txt-* (A and TXT only), then set-cookie-*, set-ede-*, etc. from parsed set-options (stacked)
 	if len(r.Question) > 0 {
@@ -382,6 +424,17 @@ func (h *Handler) Handle(r *dns.Msg, clientAddr net.Addr, transport string) *dns
 	if qname != h.domain && !strings.HasSuffix(qname, "."+h.domain) {
 		msg.Rcode = dns.RcodeRefused
 		return msg
+	}
+
+	if child := h.matchChild(qname); child != nil {
+		if qname == child.name && (q.Qtype == dns.TypeDS || q.Qtype == dns.TypeNS) {
+			h.answerChildDelegation(q, msg, child)
+			if h.signer != nil {
+				_ = h.signer.SignResponse(msg, r)
+			}
+			return msg
+		}
+		return child.handler.Handle(r, clientAddr, transport)
 	}
 
 	// Zone apex
@@ -660,6 +713,50 @@ func (h *Handler) Handle(r *dns.Msg, clientAddr net.Addr, transport string) *dns
 	return msg
 }
 
+func (h *Handler) matchChild(qname string) *algorithmChild {
+	for i := range h.children {
+		child := &h.children[i]
+		if qname == child.name || strings.HasSuffix(qname, "."+child.name) {
+			return child
+		}
+	}
+	return nil
+}
+
+func (h *Handler) answerChildDelegation(q dns.Question, msg *dns.Msg, child *algorithmChild) {
+	name := dns.Fqdn(q.Name)
+	switch q.Qtype {
+	case dns.TypeNS:
+		msg.Answer = append(msg.Answer, &dns.NS{
+			Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 0},
+			Ns:  dns.Fqdn(child.name),
+		})
+		addAaaaFromIPs(msg, dns.Fqdn(child.name), dns.TypeA, h.serverIPs)
+		addAaaaFromIPs(msg, dns.Fqdn(child.name), dns.TypeAAAA, h.serverIPs)
+		// addAaaaFromIPs appends to Answer; move glue to Additional.
+		var kept []dns.RR
+		for _, rr := range msg.Answer {
+			if rr.Header().Rrtype == dns.TypeA || rr.Header().Rrtype == dns.TypeAAAA {
+				msg.Extra = append(msg.Extra, rr)
+				continue
+			}
+			kept = append(kept, rr)
+		}
+		msg.Answer = kept
+	case dns.TypeDS:
+		if child.ds != nil {
+			ds := dns.Copy(child.ds).(*dns.DS)
+			ds.Hdr.Name = name
+			ds.Hdr.Rrtype = dns.TypeDS
+			ds.Hdr.Class = dns.ClassINET
+			ds.Hdr.Ttl = 0
+			msg.Answer = append(msg.Answer, ds)
+			return
+		}
+		msg.Ns = []dns.RR{h.soaRR(h.apexFQDN)}
+	}
+}
+
 func (h *Handler) handleApex(name string, qtype uint16, msg *dns.Msg) *dns.Msg {
 	switch qtype {
 	case dns.TypeSOA:
@@ -703,7 +800,7 @@ func (h *Handler) handleApex(name string, qtype uint16, msg *dns.Msg) *dns.Msg {
 		}
 	case dns.TypeDNSKEY:
 		// Return without SOA in Authority so SignResponse adds only DNSKEY to Answer.
-		// Keeps response under 512 bytes so validators with EDNS0 512 get full DNSKEY RRset + both RRSIGs (no truncation).
+		// UDP responses that exceed the client payload size are truncated with TC so the client retries over TCP.
 		return msg
 	case dns.TypeA:
 		addAaaaFromIPs(msg, name, dns.TypeA, h.serverIPs)

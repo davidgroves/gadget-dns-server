@@ -29,9 +29,10 @@ const indexHTML = `<!DOCTYPE html>
 		.endpoint { margin-bottom: 1.25rem; padding: 1rem; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); }
 		.endpoint p { margin: 0.25rem 0 0.5rem 0; color: var(--text-muted); }
 		.note { background: var(--surface); padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1.5rem; font-size: 0.95em; border-left: 3px solid var(--accent); color: var(--text-muted); }
-		.pre-wrap { position: relative; margin-bottom: 0.5rem; }
+		.pre-wrap { display: flex; align-items: flex-start; gap: 0.4rem; margin-bottom: 0.5rem; }
+		.pre-wrap pre { flex: 1; min-width: 0; margin: 0; }
 		.pre-wrap:last-child { margin-bottom: 0; }
-		.pre-wrap .copy-btn { position: absolute; top: 0.5rem; right: 0.5rem; background: var(--accent); color: #fff; border: none; padding: 0.25rem 0.5rem; border-radius: 4px; cursor: pointer; font-size: 0.8rem; }
+		.pre-wrap .copy-btn { flex: none; margin-top: 0.45rem; background: var(--accent); color: #fff; border: none; padding: 0.25rem 0.5rem; border-radius: 4px; cursor: pointer; font-size: 0.8rem; }
 		.pre-wrap .copy-btn:hover { background: var(--accent-hover); }
 		.type-badge { display: inline-block; margin-left: 0.35rem; padding: 0.1em 0.4em; font-size: 0.75rem; font-weight: 500; background: var(--border); color: var(--text-muted); border-radius: 4px; }
 		.set-options-group { margin-bottom: 1.25rem; padding: 1rem; border-radius: 6px; border: 1px solid var(--border); background: #1a1a24; }
@@ -296,6 +297,28 @@ const indexHTML = `<!DOCTYPE html>
 		<h2>ns-test (referral testing)</h2>
 		<p><code>unresolvable.ns-test.__ZONE__</code> returns a referral (NS records in Authority) pointing to names this server does not serve (no A/AAAA glue). A recursive resolver that follows the delegation will try to resolve those NS targets and should eventually get NXDOMAIN or timeout, leading to SERVFAIL. Use to test how resolvers handle broken delegations.</p>
 		<pre>dig unresolvable.ns-test.__ZONE__ A</pre>
+	</div>
+
+	<div class="endpoint">
+		<h2>Algorithm zones</h2>
+		<p>Each child zone <code>algN.__ZONE__</code> is a full gadget zone whose DNSKEY and RRSIG records use only that DNSSEC algorithm. The parent zone keeps its own algorithm. Gadgets such as <code>myip</code>, <code>www</code>, <code>diag</code>, and <code>dnssec-failed</code> work under the child the same way they work under the parent.</p>
+		<p>This server publishes <code>alg8</code>, <code>alg10</code>, <code>alg13</code>, <code>alg14</code>, <code>alg15</code>, <code>alg16</code>, <code>alg18</code>, and <code>alg19</code>:</p>
+		<ul style="margin:0.25rem 0 0.5rem 0; padding-left:1.25rem; color:var(--text-muted);">
+			<li><code>alg8</code> — RSASHA256</li>
+			<li><code>alg10</code> — RSASHA512</li>
+			<li><code>alg13</code> — ECDSAP256SHA256</li>
+			<li><code>alg14</code> — ECDSAP384SHA384</li>
+			<li><code>alg15</code> — ED25519</li>
+			<li><code>alg16</code> — ED448</li>
+			<li><code>alg18</code> — ML-DSA-44</li>
+			<li><code>alg19</code> — MTL-ML-DSA-44</li>
+		</ul>
+		<p>The parent answers DS and NS at each child cut. Use TCP for algorithms 18 and 19, because those signatures are larger than a typical UDP response.</p>
+		<pre>dig +tcp +dnssec myip.alg18.__ZONE__ A</pre>
+		<pre>dig +tcp +dnssec alg18.__ZONE__ DS</pre>
+		<pre>dig +tcp +dnssec alg18.__ZONE__ DNSKEY</pre>
+		<p>Algorithm 19 returns a full MTL signature. EDNS option 65050 carries a SigTag of <code>SID || right</code> from that signature. A later query with the matching SigTag returns the condensed signature. A query without the option, or with a stale tag, returns the full signature again.</p>
+		<pre>dig +tcp +dnssec myip.alg19.__ZONE__ A</pre>
 	</div>
 
 	<div class="endpoint">

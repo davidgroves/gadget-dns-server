@@ -86,6 +86,7 @@ var (
 	dnssecZSK            = flag.String("dnssec-zsk", "", "path to ZSK key (prefix for .key/.private)")
 	dnssecRRSIGInception = flag.String("dnssec-rrsig-inception", "", "RRSIG inception offset (e.g. 1h); default 1h")
 	dnssecRRSIGValidity  = flag.String("dnssec-rrsig-validity", "", "RRSIG validity duration (e.g. 24h); default 24h")
+	dnssecAlgorithm      = flag.Int("dnssec-algorithm", 0, "DNSSEC algorithm for --generate-zone-keys (8, 10, 13, 14, 15, 16, 18, 19); default tries 13, 8, then 15")
 	genKeys              = flag.Bool("generate-zone-keys", false, "generate KSK and ZSK and exit")
 	showVersion          = flag.Bool("version", false, "print version and exit")
 )
@@ -240,7 +241,15 @@ func main() {
 			os.Exit(1)
 		}
 		zone := dns.Fqdn(cfg.Domain)
-		for _, alg := range []uint8{dns.ECDSAP256SHA256, dns.RSASHA256, dns.ED25519} {
+		algs := []uint8{dns.ECDSAP256SHA256, dns.RSASHA256, dns.ED25519}
+		if *dnssecAlgorithm != 0 {
+			if !dnssec.SupportedAlgorithm(uint8(*dnssecAlgorithm)) {
+				fmt.Fprintf(os.Stderr, "unsupported --dnssec-algorithm %d\n", *dnssecAlgorithm)
+				os.Exit(1)
+			}
+			algs = []uint8{uint8(*dnssecAlgorithm)}
+		}
+		for _, alg := range algs {
 			ksk, err := dnssec.GenerateKeyPair(zone, alg, true)
 			if err != nil {
 				continue
@@ -257,7 +266,7 @@ func main() {
 				fmt.Fprintf(os.Stderr, "write ZSK: %v\n", err)
 				os.Exit(1)
 			}
-			fmt.Printf("Generated %s keys: KSK %s, ZSK %s\n", dns.AlgorithmToString[alg], *dnssecKSK, *dnssecZSK)
+			fmt.Printf("Generated %s keys: KSK %s, ZSK %s\n", dnssec.AlgorithmName(alg), *dnssecKSK, *dnssecZSK)
 			os.Exit(0)
 		}
 		fmt.Fprintf(os.Stderr, "failed to generate keys\n")
@@ -281,6 +290,10 @@ func main() {
 			logging.Warn("obtain-cert: could not derive server IPs, apex/www/diag A/AAAA may be missing", "err", err)
 		}
 		obtainHandler := handler.New(setup.HandlerConfigFrom(&cfg, serverIPs, obtainSigner, handler.Config{Version: getVersion()}))
+		if err := setup.AttachAlgorithmZones(obtainHandler, &cfg, serverIPs, handler.Config{Version: getVersion()}); err != nil {
+			fmt.Fprintf(os.Stderr, "algorithm zones: %v\n", err)
+			os.Exit(1)
+		}
 		obtainDNS := server.New(server.Config{
 			Handler:         obtainHandler,
 			UDPAddrs:        cfg.UDPAddrs(),
@@ -355,6 +368,16 @@ func main() {
 		QnameMinRecorder: qnameMinStore,
 		MetricsRecorder:  metricsRecorder,
 	}))
+	if err := setup.AttachAlgorithmZones(h, &cfg, serverIPs, handler.Config{
+		Version:          getVersion(),
+		DiagRecorder:     diagRecorder,
+		EntropyRecorder:  entropyRecorder,
+		QnameMinRecorder: qnameMinStore,
+		MetricsRecorder:  metricsRecorder,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "algorithm zones: %v\n", err)
+		os.Exit(1)
+	}
 
 	feed := httpapi.NewFeed(1000)
 	acmeResp := httpapi.NewACMEResponder()

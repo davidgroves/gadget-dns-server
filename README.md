@@ -13,7 +13,7 @@ Some testing features inspired by [whoami.akamai.net](https://whoami.akamai.net)
 - **ACME**: Obtain Let's Encrypt certificates (HTTP-01) and optional background renewal
 - **Single HTTP server** for ACME challenge, `/healthcheck`, `/metrics` (Prometheus), `/feed` (query/response stream)
 - **Config**: CLI flags, environment variables (`GADGET_*`), or YAML file. Canonical deployment: delegate the zone to this server (NS at apex), serve apex and `www.<zone>` A/AAAA — see [examples/config.yaml](examples/config.yaml).
-- **DNSSEC**: Optional on-the-fly signing with KSK/ZSK; supports ALG8 (RSASHA256), ALG13 (ECDSAP256SHA256), ALG15 (ED25519); NSEC for denial; CDS for parent
+- **DNSSEC**: Optional on-the-fly signing with KSK/ZSK; supports algorithms 8, 10, 13, 14, 15, 16, 18, and 19; NSEC for denial; CDS for parent. Optional child zones `algN.<domain>` force one algorithm, and algorithm 19 returns condensed MTL signatures when the client sends a matching SigTag
 
 ## Build
 
@@ -39,6 +39,17 @@ Generate zone keys (ECDSA P-256 by default):
 ```bash
 ./gadget-dns-server --generate-zone-keys --domain example.com --dnssec-ksk ./keys/ksk --dnssec-zsk ./keys/zsk
 ```
+
+`--dnssec-algorithm N` selects the algorithm. Supported values are 8 (RSASHA256), 10 (RSASHA512), 13 (ECDSAP256SHA256), 14 (ECDSAP384SHA384), 15 (ED25519), 16 (ED448), 18 (ML-DSA-44), and 19 (MTL-ML-DSA-44). Without that flag, key generation still tries 13, then 8, then 15.
+
+Set `dnssec_algorithm_zones` to serve child zones named `algN.<domain>`. Each child is a full gadget zone whose DNSKEY and RRSIG records use only that algorithm. The parent keeps its own keys and publishes NS, glue, and DS at each cut. Missing child keys are created at startup under `algN/ksk` and `algN/zsk` beside the parent keys. Query a child with TCP when the response is large, especially for algorithms 18 and 19:
+
+```bash
+dig +tcp +dnssec myip.alg18.example.com A
+dig +tcp +dnssec alg18.example.com DS
+```
+
+Algorithm 19 answers include a full MTL signature. EDNS option 65050 carries a SigTag of `SID || right`. A later query whose SigTag matches the ladder that signed the cached RRset receives the condensed signature.
 
 Run with DNSSEC signing:
 
@@ -107,7 +118,8 @@ Precedence: **CLI > environment > YAML**.
 - `--tls-cert`, `--tls-key`: TLS certificate and key
 - `--http-port`: HTTP server port (ACME, /healthcheck, /metrics, /feed)
 - `--acme-domain`: Comma-separated domains for ACME
-- `--dnssec`, `--dnssec-ksk`, `--dnssec-zsk`: DNSSEC signing
+- `--dnssec`, `--dnssec-ksk`, `--dnssec-zsk`, `--dnssec-algorithm`: DNSSEC signing and key generation
+- `dnssec_algorithm_zones`: child zones `algN.<domain>` forced to one DNSSEC algorithm
 - `GADGET_SERVER_IPS` or `server_ips`: Optional. IPs for zone apex, `www.<zone>`, and diag. If unset, derived from **binds** (when specific IPs) or from **interface addresses** (when binding to 0.0.0.0/::).
 - `GADGET_DIAG_RETENTION` or `diag_retention`: How long to keep diagnostic (token.diag) data; e.g. `15m`, `1h`. Default 15m. Data older than this is pruned.
 

@@ -128,6 +128,12 @@ func merge(a, b *Config) {
 	if b.DNSSECRRSIGValidity != "" {
 		a.DNSSECRRSIGValidity = b.DNSSECRRSIGValidity
 	}
+	if len(b.DNSSECAlgorithmZones) > 0 {
+		a.DNSSECAlgorithmZones = append([]int(nil), b.DNSSECAlgorithmZones...)
+	}
+	if b.DNSSECAlgorithmKeyDir != "" {
+		a.DNSSECAlgorithmKeyDir = b.DNSSECAlgorithmKeyDir
+	}
 	if b.DiagRetention != "" {
 		a.DiagRetention = b.DiagRetention
 	}

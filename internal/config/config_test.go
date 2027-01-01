@@ -109,6 +109,25 @@ func TestParseRRSIGDuration(t *testing.T) {
 	}
 }
 
+func TestLoadYAML_AlgorithmZones(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	content := []byte("domain: yaml.example.com\ndnssec: true\ndnssec_ksk_path: keys/ksk\ndnssec_zsk_path: keys/zsk\ndnssec_algorithm_zones: [8, 10, 13, 14, 15, 16, 18, 19]\n")
+	if err := os.WriteFile(path, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	c := DefaultConfig()
+	if err := LoadYAML(&c, path); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.DNSSECAlgorithmZones) != 8 || c.DNSSECAlgorithmZones[7] != 19 {
+		t.Fatalf("algorithm zones=%v", c.DNSSECAlgorithmZones)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLoadYAML_Valid(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")

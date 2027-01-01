@@ -26,6 +26,12 @@ func TestRoutes_Index(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "example.com") {
 		t.Error("body should contain zone (example.com when DiagDomain empty)")
 	}
+	body := rec.Body.String()
+	for _, want := range []string{"alg18.example.com", "alg19.example.com", "SigTag", "MTL-ML-DSA-44"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body should document algorithm zones, missing %q", want)
+		}
+	}
 }
 
 func TestRoutes_Healthcheck(t *testing.T) {
