@@ -29,10 +29,10 @@ const indexHTML = `<!DOCTYPE html>
 		.endpoint { margin-bottom: 1.25rem; padding: 1rem; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); }
 		.endpoint p { margin: 0.25rem 0 0.5rem 0; color: var(--text-muted); }
 		.note { background: var(--surface); padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1.5rem; font-size: 0.95em; border-left: 3px solid var(--accent); color: var(--text-muted); }
-		.pre-wrap { position: relative; margin-bottom: 0.5rem; }
-		.pre-wrap pre { padding-right: 4.5rem; }
+		.pre-wrap { display: flex; align-items: flex-start; gap: 0.4rem; margin-bottom: 0.5rem; }
+		.pre-wrap pre { flex: 1; min-width: 0; margin: 0; }
 		.pre-wrap:last-child { margin-bottom: 0; }
-		.pre-wrap .copy-btn { position: absolute; top: 0.5rem; right: 0.5rem; background: var(--accent); color: #fff; border: none; padding: 0.25rem 0.5rem; border-radius: 4px; cursor: pointer; font-size: 0.8rem; }
+		.pre-wrap .copy-btn { flex: none; margin-top: 0.45rem; background: var(--accent); color: #fff; border: none; padding: 0.25rem 0.5rem; border-radius: 4px; cursor: pointer; font-size: 0.8rem; }
 		.pre-wrap .copy-btn:hover { background: var(--accent-hover); }
 		.type-badge { display: inline-block; margin-left: 0.35rem; padding: 0.1em 0.4em; font-size: 0.75rem; font-weight: 500; background: var(--border); color: var(--text-muted); border-radius: 4px; }
 		.set-options-group { margin-bottom: 1.25rem; padding: 1rem; border-radius: 6px; border: 1px solid var(--border); background: #1a1a24; }
