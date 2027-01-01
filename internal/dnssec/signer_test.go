@@ -840,6 +840,53 @@ func TestSigner_SignResponse_NODATA_FixedName(t *testing.T) {
 	}
 }
 
+func TestSigner_SignResponse_ENT_NODATA(t *testing.T) {
+	ksk, _ := GenerateKeyPair("example.com.", dns.ECDSAP256SHA256, true)
+	zsk, _ := GenerateKeyPair("example.com.", dns.ECDSAP256SHA256, false)
+	signer := NewSigner("example.com", ksk, zsk)
+	h := handler.New(handler.Config{Domain: "example.com", Signer: signer})
+	addr, _ := net.ResolveUDPAddr("udp", "127.0.0.1:0")
+	for _, qname := range []string{"txt-test.example.com.", "ns-test.example.com.", "dnssec-failed.example.com."} {
+		req := new(dns.Msg)
+		req.SetQuestion(qname, dns.TypeA)
+		req.SetEdns0(4096, true)
+		msg := h.Handle(req, addr, "")
+		if msg.Rcode != dns.RcodeSuccess {
+			t.Fatalf("%s: rcode=%d want NOERROR", qname, msg.Rcode)
+		}
+		if len(msg.Answer) != 0 {
+			t.Fatalf("%s: ENT NODATA should have empty answer", qname)
+		}
+		nsec := firstNSEC(msg)
+		if nsec == nil {
+			t.Fatalf("%s: missing NSEC", qname)
+		}
+		if fqdnForCompare(nsec.Hdr.Name) != qname {
+			t.Errorf("%s: NSEC owner=%q", qname, nsec.Hdr.Name)
+		}
+		wantNext := "\\000." + qname
+		if nsec.NextDomain != wantNext {
+			t.Errorf("%s: NSEC next=%q want %q", qname, nsec.NextDomain, wantNext)
+		}
+		if bitmapHas(nsec.TypeBitMap, 128) {
+			t.Errorf("%s: ENT must not carry NXNAME, bitmap=%v", qname, nsec.TypeBitMap)
+		}
+		if len(nsec.TypeBitMap) != 2 || !bitmapHas(nsec.TypeBitMap, dns.TypeRRSIG) || !bitmapHas(nsec.TypeBitMap, dns.TypeNSEC) {
+			t.Errorf("%s: ENT bitmap=%v want only RRSIG and NSEC", qname, nsec.TypeBitMap)
+		}
+		if !nsecCoveredByRRSIG(msg) {
+			t.Errorf("%s: ENT NSEC is unsigned", qname)
+		}
+
+		plain := new(dns.Msg)
+		plain.SetQuestion(qname, dns.TypeA)
+		unsigned := h.Handle(plain, addr, "")
+		if unsigned.Rcode != dns.RcodeSuccess || len(unsigned.Answer) != 0 {
+			t.Errorf("%s without DO: rcode=%d answer=%d want NODATA", qname, unsigned.Rcode, len(unsigned.Answer))
+		}
+	}
+}
+
 func TestSigner_SignResponse_noDO_MissingName_NXDOMAIN(t *testing.T) {
 	ksk, _ := GenerateKeyPair("example.com.", dns.ECDSAP256SHA256, true)
 	zsk, _ := GenerateKeyPair("example.com.", dns.ECDSAP256SHA256, false)

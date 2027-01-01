@@ -462,6 +462,11 @@ func (s *Signer) typesAtName(name string) []uint16 {
 	if !strings.HasSuffix(nameTrim, "."+s.zone) {
 		return []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeTXT}
 	}
+	// Empty non-terminals exist only as ancestors. Compact denial lists RRSIG and NSEC.
+	switch nameTrim {
+	case "txt-test." + s.zone, "ns-test." + s.zone, "dnssec-failed." + s.zone:
+		return nil
+	}
 	label := strings.SplitN(nameTrim, ".", 2)[0]
 	// Dynamic gadget names (only TXT): delay-N, ttl-N, timestamp-N, size-N.
 	if strings.HasPrefix(label, "delay-") || strings.HasPrefix(label, "ttl-") || strings.HasPrefix(label, "timestamp-") || strings.HasPrefix(label, "size-") {

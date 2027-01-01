@@ -497,8 +497,7 @@ func (h *Handler) Handle(r *dns.Msg, clientAddr net.Addr, transport string) *dns
 			// Gadget under diag: run gadget and return its response; still record to diag
 			resp := h.handleGadget(q.Name, q.Qtype, parsed.Gadget, r, clientAddr, transport, msg)
 			if resp == nil {
-				msg.Rcode = dns.RcodeNameError
-				msg.Ns = []dns.RR{h.soaRR(h.apexFQDN)}
+				h.setNameErrorOrENT(msg, qname)
 				if h.signer != nil {
 					_ = h.signer.SignResponse(msg, r)
 				}
@@ -668,8 +667,7 @@ func (h *Handler) Handle(r *dns.Msg, clientAddr net.Addr, transport string) *dns
 	if qname == "dnssec-failed."+h.domain || strings.HasSuffix(qname, dnssecFailedSuffix) {
 		resp := h.handleDnssecFailed(q.Name, q.Qtype, r, clientAddr, transport, msg)
 		if resp == nil {
-			msg.Rcode = dns.RcodeNameError
-			msg.Ns = []dns.RR{h.soaRR(h.apexFQDN)}
+			h.setNameErrorOrENT(msg, qname)
 			if h.signer != nil {
 				_ = h.signer.SignResponse(msg, r)
 			}
@@ -684,16 +682,14 @@ func (h *Handler) Handle(r *dns.Msg, clientAddr net.Addr, transport string) *dns
 	// Top-level: parse prefix into set-options and gadget
 	parsed, ok := parseTopLevel(qname, h.domain)
 	if !ok {
-		msg.Rcode = dns.RcodeNameError
-		msg.Ns = []dns.RR{h.soaRR(h.apexFQDN)} // RFC 2308: NXDOMAIN includes SOA; signer adds NSEC
+		h.setNameErrorOrENT(msg, qname) // RFC 2308: NXDOMAIN includes SOA; signer adds NSEC
 		if h.signer != nil {
 			_ = h.signer.SignResponse(msg, r)
 		}
 		return msg
 	}
 	if parsed.Gadget == "" && len(parsed.SetOptions) == 0 {
-		msg.Rcode = dns.RcodeNameError
-		msg.Ns = []dns.RR{h.soaRR(h.apexFQDN)}
+		h.setNameErrorOrENT(msg, qname)
 		if h.signer != nil {
 			_ = h.signer.SignResponse(msg, r)
 		}
@@ -703,8 +699,7 @@ func (h *Handler) Handle(r *dns.Msg, clientAddr net.Addr, transport string) *dns
 		// Set-options only: validate each; NXDOMAIN if any invalid, else NODATA (modifiers applied in FinalizeResponse)
 		for _, label := range parsed.SetOptions {
 			if !isValidSetOption(label) {
-				msg.Rcode = dns.RcodeNameError
-				msg.Ns = []dns.RR{h.soaRR(h.apexFQDN)}
+				h.setNameErrorOrENT(msg, qname)
 				if h.signer != nil {
 					_ = h.signer.SignResponse(msg, r)
 				}
@@ -720,8 +715,7 @@ func (h *Handler) Handle(r *dns.Msg, clientAddr net.Addr, transport string) *dns
 
 	resp := h.handleGadget(q.Name, q.Qtype, parsed.Gadget, r, clientAddr, transport, msg)
 	if resp == nil {
-		msg.Rcode = dns.RcodeNameError
-		msg.Ns = []dns.RR{h.soaRR(h.apexFQDN)} // RFC 2308: NXDOMAIN includes SOA; signer adds NSEC
+		h.setNameErrorOrENT(msg, qname) // RFC 2308: NXDOMAIN includes SOA; signer adds NSEC
 		if h.signer != nil {
 			_ = h.signer.SignResponse(msg, r)
 		}
@@ -849,6 +843,27 @@ func (h *Handler) soaRR(name string) *dns.SOA {
 		Expire:  h.soa.expire,
 		Minttl:  h.soa.minttl,
 	}
+}
+
+// isEmptyNonTerminal reports names that have no records of their own but do have descendants.
+// RFC 9824 requires these queries to return NODATA, not a nonexistent-name proof.
+func (h *Handler) isEmptyNonTerminal(qname string) bool {
+	switch strings.TrimSuffix(strings.ToLower(qname), ".") {
+	case "txt-test." + h.domain, "ns-test." + h.domain, "dnssec-failed." + h.domain:
+		return true
+	default:
+		return false
+	}
+}
+
+// setNameErrorOrENT sets NXDOMAIN with SOA, or NODATA when qname is an empty non-terminal.
+func (h *Handler) setNameErrorOrENT(msg *dns.Msg, qname string) {
+	if h.isEmptyNonTerminal(qname) {
+		h.setNodataSOA(msg)
+		return
+	}
+	msg.Rcode = dns.RcodeNameError
+	msg.Ns = []dns.RR{h.soaRR(h.apexFQDN)}
 }
 
 // setNodataSOA sets msg to NODATA (Rcode Success, SOA in Ns). Use for TXT-only gadgets when qtype != TXT.
