@@ -278,16 +278,39 @@ func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		}
 	}
 	h.FinalizeResponse(r, msg)
+	// UDP answers must fit the payload size the client advertised. TC tells the client to retry over TCP.
+	if transport == "UDP" {
+		truncateToUDPSize(msg, udpPayloadLimit(r))
+	}
 	_ = w.WriteMsg(msg)
 }
 
-// FinalizeResponse applies post-Handle tweaks: EDNS OPT, default NSID (when client sent NSID), DNSKEY TC, set-noedns (omit OPT), and set-cookie/set-ede/set-nsid/set-flags/set-rcode/set-status/set-id from the first label.
+// udpPayloadLimit returns the maximum UDP response size for r.
+// No EDNS means 512 bytes. EDNS sizes below 512 are treated as 512, and sizes above 4096 are capped at 4096.
+func udpPayloadLimit(r *dns.Msg) int {
+	if r == nil {
+		return dns.MinMsgSize
+	}
+	opt := r.IsEdns0()
+	if opt == nil {
+		return dns.MinMsgSize
+	}
+	size := int(opt.UDPSize())
+	if size < dns.MinMsgSize {
+		size = dns.MinMsgSize
+	}
+	if size > 4096 {
+		size = 4096
+	}
+	return size
+}
+
+// FinalizeResponse applies post-Handle tweaks: EDNS OPT, default NSID (when client sent NSID), set-noedns (omit OPT), and set-cookie/set-ede/set-nsid/set-flags/set-rcode/set-status/set-id from the first label.
 func (h *Handler) FinalizeResponse(r *dns.Msg, msg *dns.Msg) {
 	// RFC 6891 §7: if the request had EDNS, include OPT in the response (skip for BADVERS — we already set OPT in Handle)
-	udpSize := uint16(512)
 	var reqOpt *dns.OPT
 	if reqOpt = r.IsEdns0(); reqOpt != nil && msg.Rcode != dns.RcodeBadVers {
-		udpSize = reqOpt.UDPSize()
+		udpSize := reqOpt.UDPSize()
 		if udpSize == 0 {
 			udpSize = 4096
 		}
@@ -295,14 +318,6 @@ func (h *Handler) FinalizeResponse(r *dns.Msg, msg *dns.Msg) {
 			udpSize = 4096
 		}
 		msg.SetEdns0(udpSize, reqOpt.Do())
-	}
-	// RFC 1035 §4.2: DNSKEY response often exceeds 512 bytes; set TC so client retries over TCP
-	if len(r.Question) > 0 {
-		q := r.Question[0]
-		qname := strings.TrimSuffix(strings.ToLower(q.Name), ".")
-		if qname == h.domain && q.Qtype == dns.TypeDNSKEY && udpSize <= 512 {
-			msg.Truncated = true
-		}
 	}
 	// set-answer-* / set-answer-txt-* (A and TXT only), then set-cookie-*, set-ede-*, etc. from parsed set-options (stacked)
 	if len(r.Question) > 0 {
@@ -785,7 +800,7 @@ func (h *Handler) handleApex(name string, qtype uint16, msg *dns.Msg) *dns.Msg {
 		}
 	case dns.TypeDNSKEY:
 		// Return without SOA in Authority so SignResponse adds only DNSKEY to Answer.
-		// Keeps response under 512 bytes so validators with EDNS0 512 get full DNSKEY RRset + both RRSIGs (no truncation).
+		// UDP responses that exceed the client payload size are truncated with TC so the client retries over TCP.
 		return msg
 	case dns.TypeA:
 		addAaaaFromIPs(msg, name, dns.TypeA, h.serverIPs)
