@@ -96,6 +96,10 @@ type Config struct {
 	// RRSIG validity: inception = now - inception_offset, expiration = now + validity (e.g. "1h", "24h")
 	DNSSECRRSIGInception string `yaml:"dnssec_rrsig_inception" env:"GADGET_DNSSEC_RRSIG_INCEPTION"`
 	DNSSECRRSIGValidity  string `yaml:"dnssec_rrsig_validity" env:"GADGET_DNSSEC_RRSIG_VALIDITY"`
+	// DNSSECAlgorithmZones lists child zones algN.<domain>, each forced to that DNSSEC algorithm.
+	DNSSECAlgorithmZones []int `yaml:"dnssec_algorithm_zones"`
+	// DNSSECAlgorithmKeyDir is the directory that holds algN/ksk and algN/zsk. Empty means the parent key directory.
+	DNSSECAlgorithmKeyDir string `yaml:"dnssec_algorithm_key_dir"`
 
 	// Diag: how long to keep diagnostic (token.diag) query data; e.g. "15m", "1h". Default 15m.
 	DiagRetention string `yaml:"diag_retention" env:"GADGET_DIAG_RETENTION"`
@@ -278,7 +282,29 @@ func (c *Config) Validate() error {
 	if c.DNSSEC && (c.DNSSECKSKPath == "" || c.DNSSECZSKPath == "") {
 		return fmt.Errorf("dnssec requires dnssec_ksk_path and dnssec_zsk_path")
 	}
+	if len(c.DNSSECAlgorithmZones) > 0 && !c.DNSSEC {
+		return fmt.Errorf("dnssec_algorithm_zones requires dnssec")
+	}
+	seen := map[int]bool{}
+	for _, alg := range c.DNSSECAlgorithmZones {
+		if !supportedConfigAlgorithm(alg) {
+			return fmt.Errorf("unsupported dnssec algorithm zone %d", alg)
+		}
+		if seen[alg] {
+			return fmt.Errorf("duplicate dnssec algorithm zone %d", alg)
+		}
+		seen[alg] = true
+	}
 	return nil
+}
+
+func supportedConfigAlgorithm(alg int) bool {
+	switch alg {
+	case 8, 10, 13, 14, 15, 16, 18, 19:
+		return true
+	default:
+		return false
+	}
 }
 
 // ParseServerIPs parses a comma-separated list of IPs (for env).

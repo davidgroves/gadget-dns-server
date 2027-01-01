@@ -29,7 +29,11 @@ func NewSignerFromConfig(cfg *config.Config, logCDS bool) (handler.Signer, error
 	}
 	inception := config.ParseRRSIGDuration(cfg.DNSSECRRSIGInception, time.Hour)
 	validity := config.ParseRRSIGDuration(cfg.DNSSECRRSIGValidity, 24*time.Hour)
-	s := dnssec.NewSigner(cfg.Domain, ksk, zsk, dnssec.WithRRSIGValidity(inception, validity))
+	opts := []dnssec.SignerOpt{dnssec.WithRRSIGValidity(inception, validity)}
+	if names := algorithmZoneNames(cfg); len(names) > 0 {
+		opts = append(opts, dnssec.WithDelegations(names))
+	}
+	s := dnssec.NewSigner(cfg.Domain, ksk, zsk, opts...)
 	if logCDS && cfg.DNSSECPublishCDS {
 		if r := s.CDSRecord(); r != nil {
 			logging.Info("parent DS must match CDS (KSK)", "key_tag", r.KeyTag, "algorithm", r.Algorithm, "digest_type", r.DigestType)

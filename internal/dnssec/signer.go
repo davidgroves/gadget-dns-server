@@ -3,6 +3,7 @@ package dnssec
 import (
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -17,6 +18,9 @@ type Signer struct {
 	existingNames    []string
 	inceptionOffset  time.Duration // RRSIG inception = now - inceptionOffset
 	validityDuration time.Duration // RRSIG expiration = now + validityDuration
+	delegations      map[string]struct{}
+	mtlMu            sync.Mutex
+	mtlCache         map[string]mtlCacheEntry
 }
 
 // SignerOpt is an option for NewSigner.
@@ -27,6 +31,22 @@ func WithRRSIGValidity(inceptionOffset, validityDuration time.Duration) SignerOp
 	return func(s *Signer) {
 		s.inceptionOffset = inceptionOffset
 		s.validityDuration = validityDuration
+	}
+}
+
+// WithDelegations adds child-zone cuts to the parent NSEC chain.
+// Each name is a delegation point such as alg18.example.com.
+func WithDelegations(names []string) SignerOpt {
+	return func(s *Signer) {
+		if s.delegations == nil {
+			s.delegations = make(map[string]struct{})
+		}
+		for _, name := range names {
+			fqdn := dns.Fqdn(strings.ToLower(strings.TrimSuffix(name, ".")))
+			s.delegations[fqdn] = struct{}{}
+			s.existingNames = append(s.existingNames, fqdn)
+		}
+		sort.Slice(s.existingNames, func(i, j int) bool { return dnsCanonicalLess(s.existingNames[i], s.existingNames[j]) })
 	}
 }
 
@@ -91,6 +111,8 @@ func NewSigner(zone string, ksk, zsk *KeyPair, opts ...SignerOpt) *Signer {
 		existingNames:    names,
 		inceptionOffset:  time.Hour,
 		validityDuration: 24 * time.Hour,
+		delegations:      make(map[string]struct{}),
+		mtlCache:         make(map[string]mtlCacheEntry),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -165,6 +187,10 @@ func (s *Signer) SignResponse(msg *dns.Msg, req *dns.Msg) error {
 		} else if len(msg.Ns) > 0 && msg.Ns[0].Header().Rrtype == dns.TypeSOA {
 			msg.Ns = append(msg.Ns, s.ksk.DNSKEY, s.zsk.DNSKEY)
 		}
+	}
+
+	if s.usesMTL() {
+		return s.signResponseMTL(msg, req, qnameFQDN, qtype, inception, expiration, expiredInception, expiredExpiration, futureInception, futureExpiration)
 	}
 
 	// Sign Answer section
@@ -293,8 +319,8 @@ func (s *Signer) signRRSetWithKey(rrset []dns.RR, kp *KeyPair, inception, expira
 			Expire:  86400,
 			Minttl:  300,
 		}}
-		_ = rrsig.Sign(kp.PrivateKey, wrongRRset)
-	} else if err := rrsig.Sign(kp.PrivateKey, rrset); err != nil {
+		_ = SignRRset(rrsig, wrongRRset, kp)
+	} else if err := SignRRset(rrsig, rrset, kp); err != nil {
 		return nil, err
 	}
 	// sig-fail.dnssec-failed.<zone>: deliberately invalid RRSIG for the gadget RRset (A/TXT) so validators get SERVFAIL.
@@ -499,6 +525,10 @@ func (s *Signer) typesAtName(name string) []uint16 {
 		sort.Slice(t, func(i, j int) bool { return t[i] < t[j] })
 		return t
 	}
+	if _, ok := s.delegations[dns.Fqdn(strings.ToLower(name))]; ok {
+		// Parent side of a zone cut: NS, DS, and the NSEC/RRSIG records that authenticate them.
+		return []uint16{dns.TypeNS, dns.TypeDS, dns.TypeRRSIG, dns.TypeNSEC}
+	}
 	nameTrim := strings.TrimSuffix(strings.ToLower(name), ".")
 	if !strings.HasSuffix(nameTrim, "."+s.zone) {
 		return []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeTXT}
@@ -552,7 +582,7 @@ func (s *Signer) dnssecFailedFQDN(failType string) string {
 
 // CDSRecord returns the CDS record for the KSK (for parent DS).
 func (s *Signer) CDSRecord() *dns.CDS {
-	ds := s.ksk.DNSKEY.ToDS(dns.SHA256)
+	ds := DSFromDNSKEY(s.ksk.DNSKEY)
 	if ds == nil {
 		return nil
 	}
